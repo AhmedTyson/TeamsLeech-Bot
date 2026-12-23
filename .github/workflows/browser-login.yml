@@ -66,7 +66,13 @@ jobs:
           sudo mv cloudflared /usr/local/bin/
 
       - name: Install localtunnel (fallback tunnel)
-        run: npm install -g localtunnel
+        # npm's global bin dir is not on PATH inside the later `uv run`
+        # step (verified 2026-12-23: ENOENT 'localtunnel'), so symlink the
+        # binary into /usr/local/bin like cloudflared above.
+        run: |
+          npm install -g localtunnel
+          sudo ln -sf "$(npm prefix -g)/bin/localtunnel" /usr/local/bin/localtunnel
+          localtunnel --version
 
       - name: Run browser login
         run: uv run python src/teamsleech/browser_login_main.py
