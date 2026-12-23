@@ -65,6 +65,9 @@ jobs:
           chmod +x cloudflared
           sudo mv cloudflared /usr/local/bin/
 
+      - name: Install localtunnel (fallback tunnel)
+        run: npm install -g localtunnel
+
       - name: Run browser login
         run: uv run python src/teamsleech/browser_login_main.py
         # Login window (12m) starts only after the public-health gate

@@ -736,7 +736,10 @@ async def test_run_browser_login_rotates_tunnel_when_dns_never_publishes():
         ("cloudflared", proc2, "https://live-dns.trycloudflare.com"),
     ]
 
+    start_calls = []
+
     async def fake_start_tunnel(*args, **kwargs):
+        start_calls.append(kwargs)
         return starts.pop(0)
 
     public_results = iter([False, True])
@@ -761,6 +764,10 @@ async def test_run_browser_login_rotates_tunnel_when_dns_never_publishes():
     assert proc1.terminated is True
     assert any("live-dns.trycloudflare.com" in n for n in notes)
     assert not any("dead-dns.trycloudflare.com" in n for n in notes)
+    # First start is cloudflared; the rotation start prefers localtunnel
+    # (instant wildcard DNS) before falling back to cloudflared.
+    assert not start_calls[0].get("prefer_localtunnel")
+    assert start_calls[1].get("prefer_localtunnel") is True
 
 
 @pytest.mark.asyncio
@@ -784,3 +791,44 @@ async def test_start_tunnel_retries_when_provisioning_fails():
 
     assert url == "https://abc-def.trycloudflare.com"
     assert calls == 2
+
+
+def test_parse_tunnel_url_accepts_dotted_z_shard():
+    """Some quick-tunnel hostnames carry a shard segment
+    (name.z1.trycloudflare.com) — the regex must allow dotted labels."""
+    text = "https://muscle-hourly-differences-textbooks.z1.trycloudflare.com\n"
+    assert bl.parse_tunnel_url(text) == (
+        "https://muscle-hourly-differences-textbooks.z1.trycloudflare.com"
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_tunnel_prefers_localtunnel_when_requested():
+    spawned = []
+
+    async def spawn(*args, pipe_output=False):
+        spawned.append(args[0])
+        return FakeProc(["your url is: https://abc-xyz.loca.lt\n"])
+
+    with patch.object(bl, "_spawn", spawn):
+        name, _proc, url = await bl._start_tunnel(prefer_localtunnel=True)
+
+    assert name == "localtunnel"
+    assert url == "https://abc-xyz.loca.lt"
+    assert spawned == ["localtunnel"]
+
+
+@pytest.mark.asyncio
+async def test_start_tunnel_falls_back_to_cloudflared_when_localtunnel_fails():
+    async def spawn(*args, pipe_output=False):
+        if args[0] == "localtunnel":
+            return FakeProc([])  # dies instantly, prints no URL
+        return FakeProc(["https://abc-def.trycloudflare.com\n"])
+
+    with patch.object(bl, "_spawn", spawn):
+        name, _proc, url = await bl._start_tunnel(
+            prefer_localtunnel=True, timeout=2
+        )
+
+    assert name == "cloudflared"
+    assert url == "https://abc-def.trycloudflare.com"

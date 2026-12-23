@@ -1,8 +1,9 @@
 """Remote self-login for SharePoint session cookies.
 
 Runs a headed Chromium on the runner's virtual display (Xvfb), shares it to
-the owner's phone through noVNC + a free Cloudflare quick tunnel
-(trycloudflare.com, no account, no signup), and waits while
+the owner's phone through noVNC + a free tunnel (Cloudflare quick tunnel,
+with a localtunnel rotation fallback when trycloudflare DNS never
+publishes), and waits while
 the owner logs into Microsoft himself. Credentials never touch the bot: the
 remote page is the real login.microsoftonline.com, and the only thing this
 module ever reads back is the resulting session cookies. When real
@@ -55,8 +56,13 @@ KEEP_SUBSTRINGS = (
     "microsoft.com",
 )
 
-TUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+TUNNEL_URL_RE = re.compile(r"https://[a-z0-9.-]+\.trycloudflare\.com")
 TUNNEL_ATTEMPTS = 3
+# localtunnel fallback: pre-provisioned wildcard DNS (loca.lt), so its URL
+# resolves instantly — unlike trycloudflare DNS, which sometimes never
+# publishes (observed throughout 2026-12-23).
+LOCALTUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]+\.loca\.lt")
+LOCALTUNNEL_WAIT_SECONDS = 45
 # Marker proving the public URL serves OUR noVNC page, not a foreign site
 # (a tunnel service's admin/plan page can also answer 200).
 NOVNC_MARKER = "noVNC"
@@ -333,10 +339,12 @@ async def _drain_tunnel_output(
     proc: asyncio.subprocess.Process,
     state: dict[str, str],
     found: asyncio.Event,
+    url_re: re.Pattern[str] = TUNNEL_URL_RE,
+    label: str = "cloudflared",
 ) -> None:
     """Drain tunnel stdout forever: log every line (Registered/ERR lines
     are the only diagnostics when DNS never publishes) and capture the
-    public URL. Without this the pipe fills and blocks cloudflared."""
+    public URL. Without this the pipe fills and blocks the tunnel."""
     try:
         if proc.stdout is None:
             return
@@ -346,16 +354,16 @@ async def _drain_tunnel_output(
                 break
             text = line.decode(errors="replace").rstrip()
             if text:
-                log.info("cloudflared: %s", text)
+                log.info("%s: %s", label, text)
             if "url" not in state:
-                url = parse_tunnel_url(text, TUNNEL_URL_RE)
+                url = parse_tunnel_url(text, url_re)
                 if url:
                     state["url"] = url
                     found.set()
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        log.debug("cloudflared drain ended: %s", exc)
+        log.debug("%s drain ended: %s", label, exc)
     finally:
         _TUNNEL_DRAINS.pop(id(proc), None)
         # Wake the waiter on EOF too, so a dead cloudflared (e.g. 429
@@ -377,13 +385,12 @@ async def _cancel_tunnel_drains(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _start_tunnel(
+async def _start_cloudflared_tunnel(
     timeout: int = TUNNEL_WAIT_SECONDS,
 ) -> tuple[str, asyncio.subprocess.Process, str | None]:
-    """Start the public tunnel: a cloudflared quick tunnel. Free, no
-    account, no signup — the only tunnel we use. Returns (name, proc,
-    public_url or None). Output keeps draining (and logging) for the
-    whole session; see _drain_tunnel_output."""
+    """Start a cloudflared quick tunnel (free, no account). Returns
+    (name, proc, public_url or None). Output keeps draining (and
+    logging) for the whole session; see _drain_tunnel_output."""
     cf: asyncio.subprocess.Process | None = None
     for attempt in range(1, TUNNEL_ATTEMPTS + 1):
         cf = await _spawn(
@@ -420,6 +427,56 @@ async def _start_tunnel(
             await asyncio.sleep(5 * attempt)
     assert cf is not None  # loop always spawns at least once
     return "cloudflared", cf, None
+
+
+async def _start_localtunnel(
+    timeout: int = LOCALTUNNEL_WAIT_SECONDS,
+) -> tuple[str, asyncio.subprocess.Process, str | None]:
+    """Start a localtunnel (free, no account; binary installed by the
+    workflow). Its URL resolves instantly via loca.lt wildcard DNS."""
+    proc = await _spawn(
+        "localtunnel", "--port", str(NOVNC_PORT), pipe_output=True
+    )
+    state: dict[str, str] = {}
+    found = asyncio.Event()
+    _TUNNEL_DRAINS[id(proc)] = asyncio.create_task(
+        _drain_tunnel_output(
+            proc, state, found, url_re=LOCALTUNNEL_URL_RE, label="localtunnel"
+        )
+    )
+    try:
+        await asyncio.wait_for(found.wait(), timeout=timeout)
+    except TimeoutError:
+        pass
+    url = state.get("url")
+    if not url:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        await _cancel_tunnel_drains([("localtunnel", proc)])
+    return "localtunnel", proc, url
+
+
+async def _start_tunnel(
+    timeout: int = TUNNEL_WAIT_SECONDS,
+    prefer_localtunnel: bool = False,
+) -> tuple[str, asyncio.subprocess.Process, str | None]:
+    """Start the public tunnel. Default: cloudflared. When
+    prefer_localtunnel is set (first rotation, after a cloudflared DNS
+    failure), try localtunnel first and fall back to cloudflared."""
+    if prefer_localtunnel:
+        try:
+            name, proc, url = await _start_localtunnel()
+            if url:
+                return name, proc, url
+            log.warning("localtunnel gave no URL; falling back to cloudflared.")
+        except Exception as exc:
+            log.warning(
+                "localtunnel failed to start (%s); falling back to cloudflared.",
+                exc,
+            )
+    return await _start_cloudflared_tunnel(timeout=timeout)
 
 
 def _dead_helpers(procs: list[tuple[str, asyncio.subprocess.Process]]) -> list[str]:
@@ -571,7 +628,9 @@ async def run_browser_login(
             except ProcessLookupError:
                 pass
             await _cancel_tunnel_drains([(tunnel_name, tunnel)])
-            tunnel_name, tunnel, url = await _start_tunnel()
+            tunnel_name, tunnel, url = await _start_tunnel(
+                prefer_localtunnel=(rotation == 0)
+            )
             procs.append((tunnel_name, tunnel))
             if not url:
                 await notify(
