@@ -20,6 +20,7 @@ import secrets
 import shutil
 import tempfile
 from collections.abc import Awaitable, Callable
+from urllib.parse import urlparse
 
 import httpx
 
@@ -55,6 +56,7 @@ KEEP_SUBSTRINGS = (
 )
 
 TUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+TUNNEL_ATTEMPTS = 3
 # Marker proving the public URL serves OUR noVNC page, not a foreign site
 # (a tunnel service's admin/plan page can also answer 200).
 NOVNC_MARKER = "noVNC"
@@ -67,8 +69,22 @@ NOVNC_WEB = "/usr/share/novnc"
 POLL_SECONDS = 5
 TUNNEL_WAIT_SECONDS = 45
 LOCAL_HEALTH_SECONDS = 30
-PUBLIC_HEALTH_SECONDS = 90
+# trycloudflare DNS provisioning is slow and flaky (observed A-record
+# publication at 31-190s, and tunnels whose record never publishes; the
+# old single 90s gate failed every run on 2026-12-23). Per-attempt gate
+# window, with rotation to a fresh tunnel on expiry (see run_browser_login).
+PUBLIC_HEALTH_SECONDS = 180
+TUNNEL_ROTATIONS = 3
 DEFAULT_TIMEOUT_MINUTES = 12
+
+# DNS-over-HTTPS endpoints used to check tunnel DNS bypassing the runner's
+# own resolver (which negative-caches NXDOMAIN while the record propagates).
+DOH_ENDPOINTS: tuple[tuple[str, dict[str, str]], ...] = (
+    ("https://1.1.1.1/dns-query", {"accept": "application/dns-json"}),
+    ("https://8.8.8.8/resolve", {}),
+)
+# cloudflared stdout drain tasks, keyed by id(proc).
+_TUNNEL_DRAINS: dict[int, asyncio.Task] = {}
 
 Notify = Callable[[str], Awaitable[None]]
 
@@ -81,9 +97,14 @@ def generate_password() -> str:
 def parse_tunnel_url(
     text: str, url_re: re.Pattern[str] = TUNNEL_URL_RE
 ) -> str | None:
-    """Extract the public tunnel URL from tunnel log output."""
-    match = url_re.search(text)
-    return match.group(0) if match else None
+    """Extract the public tunnel URL from tunnel log output.
+
+    The provisioning API host (api.trycloudflare.com) appears in error
+    lines and must never be mistaken for our tunnel's URL."""
+    for match in url_re.finditer(text):
+        if match.group(0) != "https://api.trycloudflare.com":
+            return match.group(0)
+    return None
 
 
 def filter_session_cookies(
@@ -154,15 +175,64 @@ async def _spawn(
     return await asyncio.create_subprocess_exec(*args)
 
 
-async def _http_get(url: str, timeout: float = 8.0) -> tuple[int | None, str]:
-    """GET a URL; return (HTTP status, first bytes of body) or (None, "")."""
+async def _http_get_detail(
+    url: str,
+    timeout: float = 8.0,
+    headers: dict[str, str] | None = None,
+    extensions: dict | None = None,
+) -> tuple[int | None, str, str]:
+    """GET a URL; return (status, first bytes, error) — error non-empty iff
+    the request never got a response (e.g. DNS NXDOMAIN)."""
     try:
         async with httpx.AsyncClient(follow_redirects=True) as client:
-            resp = await client.get(url, timeout=timeout)
-            return resp.status_code, resp.text[:4096]
+            resp = await client.get(
+                url, timeout=timeout, headers=headers, extensions=extensions
+            )
+            return resp.status_code, resp.text[:4096], ""
     except Exception as exc:
-        log.debug("health probe %s failed: %s", url, exc)
-        return None, ""
+        return None, "", f"{type(exc).__name__}: {exc}"
+
+
+async def _http_get(url: str, timeout: float = 8.0) -> tuple[int | None, str]:
+    """GET a URL; return (HTTP status, first bytes of body) or (None, "")."""
+    status, body, _err = await _http_get_detail(url, timeout)
+    return status, body
+
+
+async def resolve_host_via_doh(host: str) -> list[str]:
+    """Resolve A records via public DNS-over-HTTPS; [] while unpublished."""
+    for endpoint, headers in DOH_ENDPOINTS:
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(
+                    endpoint,
+                    params={"name": host, "type": "A"},
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                answers = resp.json().get("Answer") or []
+                ips = [
+                    str(a["data"])
+                    for a in answers
+                    if a.get("type") == 1 and a.get("data")
+                ]
+                if ips:
+                    return ips
+        except Exception as exc:
+            log.debug("DoH lookup %s via %s failed: %s", host, endpoint, exc)
+    return []
+
+
+async def _http_get_via_ip(
+    host: str, ip: str
+) -> tuple[int | None, str, str]:
+    """GET the viewer's page by IP, presenting host as Host header and
+    SNI — reaches the tunnel edge without needing local DNS to resolve."""
+    return await _http_get_detail(
+        f"https://{ip}/vnc.html",
+        headers={"Host": host},
+        extensions={"sni_hostname": host},
+    )
 
 
 async def _http_status(url: str, timeout: float = 8.0) -> int | None:
@@ -203,17 +273,35 @@ async def wait_for_public_tunnel(
     must carry the noVNC marker. The link only goes out after this passes.
     """
     url = tunnel_url.rstrip("/") + "/vnc.html"
+    host = urlparse(tunnel_url).hostname or ""
     loop = asyncio.get_event_loop()
     deadline = loop.time() + timeout
     while loop.time() < deadline:
-        status, body = await _http_get(url)
+        status, body, err = await _http_get_detail(url)
         ours = status == 200 and NOVNC_MARKER in body
-        log.info(
-            "Public tunnel health: %s -> %s%s", url, status,
-            "" if status != 200 else (" (our viewer)" if ours else " (FOREIGN page, not our viewer)"),
-        )
         if ours:
+            log.info("Public tunnel health: %s -> 200 (our viewer)", url)
             return True
+        # Local DNS may still NXDOMAIN (negative cache) after Cloudflare
+        # publishes the record — probe by DoH-resolved IP + SNI instead.
+        ips = await resolve_host_via_doh(host) if host else []
+        note = "DNS not yet published" if not ips else f"DNS via DoH: {ips}"
+        for ip in ips:
+            ip_status, ip_body, ip_err = await _http_get_via_ip(host, ip)
+            if ip_status == 200 and NOVNC_MARKER in ip_body:
+                log.info(
+                    "Public tunnel health via DoH IP %s -> 200 (our viewer)", ip
+                )
+                return True
+            note += f"; via {ip} -> {ip_status} {ip_err}".rstrip()
+        log.info(
+            "Public tunnel health: %s -> %s%s%s [%s]",
+            url,
+            status,
+            f" ({err})" if err else "",
+            " (FOREIGN page, not our viewer)" if status == 200 else "",
+            note,
+        )
         await asyncio.sleep(poll_seconds)
     return False
 
@@ -241,20 +329,97 @@ async def _wait_tunnel_url(
     return None
 
 
-async def _start_tunnel() -> tuple[str, asyncio.subprocess.Process, str | None]:
+async def _drain_tunnel_output(
+    proc: asyncio.subprocess.Process,
+    state: dict[str, str],
+    found: asyncio.Event,
+) -> None:
+    """Drain tunnel stdout forever: log every line (Registered/ERR lines
+    are the only diagnostics when DNS never publishes) and capture the
+    public URL. Without this the pipe fills and blocks cloudflared."""
+    try:
+        if proc.stdout is None:
+            return
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            text = line.decode(errors="replace").rstrip()
+            if text:
+                log.info("cloudflared: %s", text)
+            if "url" not in state:
+                url = parse_tunnel_url(text, TUNNEL_URL_RE)
+                if url:
+                    state["url"] = url
+                    found.set()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.debug("cloudflared drain ended: %s", exc)
+    finally:
+        _TUNNEL_DRAINS.pop(id(proc), None)
+        # Wake the waiter on EOF too, so a dead cloudflared (e.g. 429
+        # provisioning failure) fails fast instead of burning the timeout.
+        found.set()
+
+
+async def _cancel_tunnel_drains(
+    procs: list[tuple[str, asyncio.subprocess.Process]],
+) -> None:
+    """Cancel any still-running tunnel drain tasks for these processes."""
+    tasks = []
+    for _name, proc in procs:
+        task = _TUNNEL_DRAINS.pop(id(proc), None)
+        if task is not None and not task.done():
+            task.cancel()
+            tasks.append(task)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _start_tunnel(
+    timeout: int = TUNNEL_WAIT_SECONDS,
+) -> tuple[str, asyncio.subprocess.Process, str | None]:
     """Start the public tunnel: a cloudflared quick tunnel. Free, no
     account, no signup — the only tunnel we use. Returns (name, proc,
-    public_url or None)."""
-    cf = await _spawn(
-        "cloudflared",
-        "tunnel",
-        "--url",
-        f"http://localhost:{NOVNC_PORT}",
-        "--no-autoupdate",
-        pipe_output=True,
-    )
-    url = await _wait_tunnel_url(cf, TUNNEL_URL_RE)
-    return "cloudflared", cf, url
+    public_url or None). Output keeps draining (and logging) for the
+    whole session; see _drain_tunnel_output."""
+    cf: asyncio.subprocess.Process | None = None
+    for attempt in range(1, TUNNEL_ATTEMPTS + 1):
+        cf = await _spawn(
+            "cloudflared",
+            "tunnel",
+            "--url",
+            f"http://localhost:{NOVNC_PORT}",
+            "--no-autoupdate",
+            pipe_output=True,
+        )
+        state: dict[str, str] = {}
+        found = asyncio.Event()
+        _TUNNEL_DRAINS[id(cf)] = asyncio.create_task(
+            _drain_tunnel_output(cf, state, found)
+        )
+        try:
+            await asyncio.wait_for(found.wait(), timeout=timeout)
+        except TimeoutError:
+            pass
+        url = state.get("url")
+        if url:
+            return "cloudflared", cf, url
+        log.warning(
+            "cloudflared attempt %d/%d produced no tunnel URL",
+            attempt,
+            TUNNEL_ATTEMPTS,
+        )
+        try:
+            cf.terminate()
+        except ProcessLookupError:
+            pass
+        await _cancel_tunnel_drains([("cloudflared", cf)])
+        if attempt < TUNNEL_ATTEMPTS:
+            await asyncio.sleep(5 * attempt)
+    assert cf is not None  # loop always spawns at least once
+    return "cloudflared", cf, None
 
 
 def _dead_helpers(procs: list[tuple[str, asyncio.subprocess.Process]]) -> list[str]:
@@ -382,12 +547,39 @@ async def run_browser_login(
                 " Please tap 🖥 Browser Login again."
             )
             return False
-        if not await wait_for_public_tunnel(url):
-            await notify(
-                "❌ The login link never came online."
-                " Please tap 🖥 Browser Login again."
+        # Rotation: a tunnel whose DNS never publishes is replaced with a
+        # fresh one (new hostname, new provisioning roll) instead of
+        # failing the whole session.
+        for rotation in range(TUNNEL_ROTATIONS):
+            if await wait_for_public_tunnel(url):
+                break
+            if rotation == TUNNEL_ROTATIONS - 1:
+                await notify(
+                    "❌ The login link never came online."
+                    " Please tap 🖥 Browser Login again."
+                )
+                return False
+            log.warning(
+                "Tunnel %s never came online; rotating to a fresh tunnel"
+                " (%d/%d)",
+                url,
+                rotation + 2,
+                TUNNEL_ROTATIONS,
             )
-            return False
+            try:
+                tunnel.terminate()
+            except ProcessLookupError:
+                pass
+            await _cancel_tunnel_drains([(tunnel_name, tunnel)])
+            tunnel_name, tunnel, url = await _start_tunnel()
+            procs.append((tunnel_name, tunnel))
+            if not url:
+                await notify(
+                    "❌ Browser login could not start its secure link."
+                    " Please tap 🖥 Browser Login again."
+                )
+                return False
+            log.info("Tunnel up via %s: %s", tunnel_name, url)
         log.info("Tunnel verified live: %s serves our viewer.", url)
 
         await notify(
@@ -464,5 +656,6 @@ async def run_browser_login(
             await asyncio.gather(
                 *(p.wait() for _, p in procs), return_exceptions=True
             )
+        await _cancel_tunnel_drains(procs)
         shutil.rmtree(tmpdir, ignore_errors=True)
         log.info("Browser login session cleaned up.")

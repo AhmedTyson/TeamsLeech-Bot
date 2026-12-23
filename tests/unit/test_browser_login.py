@@ -1,5 +1,7 @@
 """Unit tests for the remote-browser self-login service."""
 
+import asyncio
+import logging
 import sys
 import types
 from unittest.mock import patch
@@ -318,9 +320,12 @@ async def test_run_browser_login_tunnel_failure():
     async def notify(text):
         notes.append(text)
 
+    async def no_tunnel():
+        return "cloudflared", FakeProc(), None
+
     with (
         patch.object(bl, "_spawn", _fake_spawn(["no url ever\n"])),
-        patch.object(bl, "_wait_tunnel_url", _none()),
+        patch.object(bl, "_start_tunnel", no_tunnel),
         patch.dict(sys.modules, {"playwright.async_api": pw_module}),
     ):
         ok = await bl.run_browser_login(notify=notify, timeout_minutes=1)
@@ -605,3 +610,177 @@ async def test_run_browser_login_helper_crash_detected():
 
     assert ok is False
     assert any("Browser login failed" in n for n in notes)
+
+
+@pytest.mark.asyncio
+async def test_resolve_host_via_doh_returns_a_records(respx_mock):
+    """DNS-over-HTTPS bypasses a runner resolver stuck on NXDOMAIN."""
+    respx_mock.get(
+        "https://1.1.1.1/dns-query?name=abc.trycloudflare.com&type=A"
+    ).mock(
+        return_value=__import__("httpx").Response(
+            200,
+            json={
+                "Answer": [
+                    {"name": "abc.trycloudflare.com", "type": 1,
+                     "data": "104.16.231.132"},
+                    {"name": "abc.trycloudflare.com", "type": 28,
+                     "data": "2606:4700::6810:e684"},
+                ]
+            },
+        )
+    )
+    assert await bl.resolve_host_via_doh("abc.trycloudflare.com") == [
+        "104.16.231.132"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_wait_for_public_tunnel_passes_via_doh_ip_when_system_dns_down(
+    respx_mock,
+):
+    """System DNS NXDOMAIN must not fail the gate once DoH-provisioned IP
+    serves our viewer (connect by IP with Host/SNI = tunnel hostname)."""
+    import httpx
+
+    url = "https://abc.trycloudflare.com/vnc.html"
+    route = respx_mock.get(url)
+    route.side_effect = httpx.ConnectError(
+        "getaddrinfo failed", request=httpx.Request("GET", url)
+    )
+    respx_mock.get(
+        "https://1.1.1.1/dns-query?name=abc.trycloudflare.com&type=A"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={"Answer": [
+                {"name": "abc.trycloudflare.com", "type": 1,
+                 "data": "104.16.231.132"},
+            ]},
+        )
+    )
+    respx_mock.get("https://104.16.231.132/vnc.html").mock(
+        return_value=httpx.Response(200, text="<html><title>noVNC</title></html>")
+    )
+    ok = await bl.wait_for_public_tunnel(
+        "https://abc.trycloudflare.com", timeout=5, poll_seconds=0.01
+    )
+    assert ok is True
+
+
+@pytest.mark.asyncio
+async def test_start_tunnel_drains_and_logs_output_after_url(caplog):
+    """cloudflared stdout must keep draining after the URL line: otherwise
+    its pipe fills and blocks the tunnel, and Registered/ERR lines (the
+    only diagnostics when DNS never publishes) are lost."""
+    proc = FakeProc([
+        "https://abc-def.trycloudflare.com\n",
+        "INF Registered tunnel connection connIndex=0\n",
+        "INF still alive\n",
+    ])
+
+    async def spawn(*args, pipe_output=False):
+        return proc
+
+    with (
+        caplog.at_level(logging.INFO, logger="browser_login"),
+        patch.object(bl, "_spawn", spawn),
+    ):
+        _name, _tunnel, url = await bl._start_tunnel()
+        await asyncio.sleep(0.1)  # let the drain task consume the rest
+
+    assert url == "https://abc-def.trycloudflare.com"
+    assert proc.stdout._lines == []
+    assert "Registered tunnel connection" in caplog.text
+
+
+def test_parse_tunnel_url_rejects_api_host():
+    """Error lines referencing the provisioning API endpoint
+    (https://api.trycloudflare.com/...) must not count as our tunnel URL;
+    a real banner URL later in the same output still must."""
+    assert bl.parse_tunnel_url(
+        "provisioning failed POST https://api.trycloudflare.com/tunnel 429\n"
+    ) is None
+    text = (
+        "failed https://api.trycloudflare.com/tunnel\n"
+        "https://funny-words-123.trycloudflare.com created\n"
+    )
+    assert bl.parse_tunnel_url(text) == "https://funny-words-123.trycloudflare.com"
+
+
+@pytest.mark.asyncio
+async def test_run_browser_login_rotates_tunnel_when_dns_never_publishes():
+    """If a tunnel's DNS record never publishes within the per-attempt
+    window, rotate to a fresh tunnel (new hostname/provisioning roll)
+    instead of failing the whole session."""
+    context = FakeContext([
+        [{"name": "FedAuth", "value": "x", "domain": "tenant.sharepoint.com"}],
+    ])
+    context.pages = [types.SimpleNamespace(goto=_async_noop())]
+    pw_module, _ = _fake_playwright(context)
+    notes = []
+    saved = {}
+
+    async def notify(text):
+        notes.append(text)
+
+    async def rotate_secret(name, value):
+        saved[name] = value
+
+    async def healthy_local(**kwargs):
+        return True
+
+    proc1, proc2 = FakeProc(), FakeProc()
+    starts = [
+        ("cloudflared", proc1, "https://dead-dns.trycloudflare.com"),
+        ("cloudflared", proc2, "https://live-dns.trycloudflare.com"),
+    ]
+
+    async def fake_start_tunnel(*args, **kwargs):
+        return starts.pop(0)
+
+    public_results = iter([False, True])
+
+    async def public_gate(*args, **kwargs):
+        return next(public_results)
+
+    with (
+        patch.object(bl, "_spawn", _fake_spawn([])),
+        patch.object(bl, "_start_tunnel", fake_start_tunnel),
+        patch.object(bl, "wait_for_local_origin", healthy_local),
+        patch.object(bl, "wait_for_public_tunnel", public_gate),
+        patch.object(bl, "rotate_github_secret", rotate_secret),
+        patch.object(bl, "dispatch_workflow", _async_noop()),
+        patch.dict(sys.modules, {"playwright.async_api": pw_module}),
+    ):
+        ok = await bl.run_browser_login(
+            notify=notify, timeout_minutes=1, site_url="https://tenant.sharepoint.com/"
+        )
+
+    assert ok is True
+    assert proc1.terminated is True
+    assert any("live-dns.trycloudflare.com" in n for n in notes)
+    assert not any("dead-dns.trycloudflare.com" in n for n in notes)
+
+
+@pytest.mark.asyncio
+async def test_start_tunnel_retries_when_provisioning_fails():
+    """A dead cloudflared (e.g. tunnelstore 429) is retried with a fresh
+    spawn instead of failing the whole login session."""
+    procs = [
+        FakeProc(["quick tunnel provisioning failed with status 429\n"]),
+        FakeProc(["https://abc-def.trycloudflare.com\n"]),
+    ]
+    calls = 0
+
+    async def spawn(*args, pipe_output=False):
+        nonlocal calls
+        proc = procs[min(calls, len(procs) - 1)]
+        calls += 1
+        return proc
+
+    with patch.object(bl, "_spawn", spawn):
+        _name, _tunnel, url = await bl._start_tunnel(timeout=2)
+
+    assert url == "https://abc-def.trycloudflare.com"
+    assert calls == 2
